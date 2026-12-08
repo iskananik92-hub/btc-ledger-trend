@@ -7,6 +7,10 @@
 //   - Exit when the fast EMA crosses back below the slow EMA (sell 100%),
 //     or when total holdings fall 3% from the peak at the start of the current
 //     invested stretch (drawdown brake: liquidate everything, pause 12 steps).
+//   - Take-profit: when a position is up 10% from its entry close, sell 50%
+//     of total holdings once for that position (with the standard 50% position
+//     size this banks nearly the whole gain), so a strong run is locked in
+//     instead of being ridden back down into the close.
 //   - At most 2 entries per asset; a second entry only on momentum above 2.4%.
 //   - 2-step cooldown after a sell; no new entries in the last 3 steps
 //     (an order decided on the last step never fills).
@@ -42,6 +46,7 @@ const BUY_PCT = 50;
 const MAX_ENTRIES = 2;
 const BRAKE = 0.03;
 const BRAKE_PAUSE = 12;
+const LOCK_THR = 0.10; // take-profit: a position up 10% from its entry close banks 50% of total holdings, once per position
 const COOLDOWN = 2;
 const LAST_ENTRY_STEP = 285; // the window is 288 steps; orders on the last steps never fill
 const HOLD = { action: 'hold' } as const;
@@ -60,6 +65,8 @@ const pos = new Map<Asset, bigint>();
 const pending = new Map<Asset, Pending>();
 const closes = new Map<Asset, bigint[]>();
 const peakClose = new Map<Asset, number>();
+const entryClose = new Map<Asset, number>(); // close at the step a position's first buy filled
+const locked = new Map<Asset, boolean>(); // take-profit already taken for the current position
 const entries = new Map<Asset, number>();
 const coolUntil = new Map<Asset, number>();
 let tradePeak = 1_000_000_000_000n; // equity peak at the start of the current invested stretch
@@ -71,6 +78,8 @@ for (const a of ASSETS) {
   pos.set(a, 0n);
   closes.set(a, []);
   peakClose.set(a, 0);
+  entryClose.set(a, 0);
+  locked.set(a, false);
   entries.set(a, 0);
   coolUntil.set(a, -1);
 }
@@ -154,6 +163,8 @@ function decide(line: string): object {
           pos.set(a, pos.get(a)! + qty);
           entries.set(a, entries.get(a)! + 1);
           peakClose.set(a, Number(k));
+          entryClose.set(a, Number(k));
+          locked.set(a, false);
         }
       } else {
         const proceeds = (valueOf(p.amount, o) * 9970n) / 10000n;
@@ -195,6 +206,14 @@ function decide(line: string): object {
     if (emaF < emaS) {
       coolUntil.set(a, step + COOLDOWN);
       return sell(a, tt, 100);
+    }
+    // Take-profit: once a position is up 10% from its entry close, bank 50%
+    // of total holdings. With the standard 50% position size that is nearly
+    // the whole position, so a strong run is locked in instead of being ridden
+    // back down into the close; the small remainder still rides the EMA exit.
+    if (LOCK_THR > 0 && !locked.get(a) && entryClose.get(a)! > 0 && Number(k) / entryClose.get(a)! - 1 > LOCK_THR) {
+      locked.set(a, true);
+      return sell(a, tt, 50);
     }
     if (entries.get(a)! < MAX_ENTRIES && mom > 2 * MOM_THR && emaF > emaS) {
       return buy(a, tt, BUY_PCT);
